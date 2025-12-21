@@ -74,19 +74,31 @@ class LogLevel(Enum):
     
     @classmethod
     def from_string(cls, level_str: str) -> Optional['LogLevel']:
+        if not level_str:
+            return None
+        level_str = level_str.upper().strip()
         try:
-            return cls[level_str.upper()]
+            return cls[level_str]
         except KeyError:
+            aliases = {
+                'WARN': 'WARNING',
+                'ERR': 'ERROR', 
+                'CRIT': 'CRITICAL',
+                'FATAL': 'CRITICAL',
+                'EMERG': 'EMERGENCY'
+            }
+            if level_str in aliases:
+                return cls[aliases[level_str]]
             for member in cls:
                 if member.name == level_str.upper():
                     return member
             return None
 
 class SizedTTLCache:
-    def __init__(self, maxsize=1000, ttl=3600):
+    def __init__(self, maxsize: int = 1000, ttl: float = 3600):
         self.maxsize = maxsize
         self.ttl = ttl
-        self._cache = OrderedDict()
+        self._cache: OrderedDict = OrderedDict()
     
     def __call__(self, func):
         def wrapper(*args):
@@ -566,8 +578,15 @@ class LogParser:
         self.last_year = year
         return year
     
-    @lru_cache(maxsize=10000)
     def _parse_iso_timestamp(self, ts_str: str) -> Optional[datetime]:
+        try:
+            from dateutil.parser import isoparse
+            return isoparse(ts_str.replace(' ', 'T'))
+        except ImportError:
+            return self._parse_iso_timestamp_fallback(ts_str)
+    
+    @lru_cache(maxsize=10000)
+    def _parse_iso_timestamp_fallback(self, ts_str: str) -> Optional[datetime]:
         ts_str = ts_str.replace(' ', 'T')
         formats = [
             "%Y-%m-%dT%H:%M:%S.%fZ", "%Y-%m-%dT%H:%M:%SZ",
@@ -619,13 +638,17 @@ class LogParser:
         return None
     
     def _get_likely_patterns(self, line: str) -> List[Tuple[Pattern, str, str]]:
-        if line.startswith(('Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 
-                           'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec')):
+        if not line or len(line) < 15:
+            return []
+        
+        if line[:3] in MONTHS:
             return [p for p in self._compiled_patterns if p[1].startswith('traditional')]
         elif re.match(r'^\d{4}-\d{2}-\d{2}', line):
             return [p for p in self._compiled_patterns if p[1].startswith(('iso', 'journal'))]
+        elif ':' in line and len(line.split(':', 1)) > 1:
+            return [p for p in self._compiled_patterns if 'service' in p[0].groupindex]
         else:
-            return self._compiled_patterns
+            return []
     
     def _is_likely_log_line(self, line: str) -> bool:
         if not line or len(line) < 15:
@@ -681,6 +704,8 @@ class RSyslogAnalyzer:
         self.config = config or AnalyzerConfig()
         
         if log_file:
+            if not log_file or not log_file.strip():
+                raise ValueError("Log file path cannot be empty")
             if not self._is_safe_path(log_file):
                 raise SecurityError(f"Unsafe log file path: {log_file}")
             self.log_file = log_file
@@ -700,13 +725,21 @@ class RSyslogAnalyzer:
         
         self._processed_lines = 0
         self._parsed_entries = 0
-        self._memory_warning_issued = False
+        self._memory_limit_reached = False
         
         if self.log_file:
             self.audit_logger.log_access(
                 os.getenv('USER', 'unknown'), 
                 self.log_file, 
                 'analyzer_start'
+            )
+
+    def __del__(self):
+        if hasattr(self, 'log_file') and self.log_file:
+            self.audit_logger.log_access(
+                os.getenv('USER', 'unknown'),
+                self.log_file,
+                'analyzer_stop'
             )
 
     def _is_readable_log(self, path: str) -> bool:
@@ -752,31 +785,46 @@ class RSyslogAnalyzer:
         return selected
 
     def _is_safe_path(self, path: str) -> bool:
+        allowed_dirs = [
+            Path('/var/log'),
+            Path('/var/log/rsyslog'),
+            Path('/var/log/syslog.d'),
+            Path('/var/log/journal')
+        ]
+        
         try:
             resolved = Path(path).resolve(strict=True)
-            allowed_dirs = [
-                Path('/var/log'),
-                Path('/var/log/rsyslog'),
-                Path('/var/log/syslog.d'),
-                Path('/var/log/journal')
-            ]
             
-            current = resolved
-            while current != Path('/'):
-                if current.is_symlink():
-                    target = current.readlink()
-                    if not target.is_absolute():
-                        target = (current.parent / target).resolve()
-                    if not self._is_path_in_allowed_dirs(target, allowed_dirs):
-                        return False
-                current = current.parent
+            if resolved.is_symlink():
+                target = resolved.readlink()
+                if not target.is_absolute():
+                    target = (resolved.parent / target).resolve()
+                if not self._is_path_in_allowed_dirs(target, allowed_dirs):
+                    return False
+                resolved = target.resolve()
             
-            return self._is_path_in_allowed_dirs(resolved, allowed_dirs)
+            for allowed_dir in allowed_dirs:
+                if resolved == allowed_dir or resolved.parent == allowed_dir:
+                    return True
+                try:
+                    relative = resolved.relative_to(allowed_dir)
+                    if '..' not in str(relative):
+                        return True
+                except ValueError:
+                    continue
+            return False
         except (OSError, RuntimeError):
             return False
     
     def _is_path_in_allowed_dirs(self, path: Path, allowed_dirs: List[Path]) -> bool:
-        return any(path.is_relative_to(allowed_dir) for allowed_dir in allowed_dirs)
+        for allowed_dir in allowed_dirs:
+            try:
+                relative = path.relative_to(allowed_dir)
+                if '..' not in str(relative):
+                    return True
+            except ValueError:
+                continue
+        return False
 
     @contextmanager
     def _open_log_file(self, file_path: str):
@@ -886,32 +934,41 @@ class RSyslogAnalyzer:
 
     def _process_file(self, metrics: PerformanceMetrics):
         for entry in self.stream_logs():
-            self._process_entry(entry)
+            if not self._process_entry(entry, metrics):
+                break
             metrics.lines_processed += 1
             if entry:
                 metrics.entries_parsed += 1
 
     def _process_file_with_progress(self, progress, task, metrics: PerformanceMetrics):
-        entries_processed = 0
+        last_update = 0
+        bytes_read = 0
+        
         for entry in self.stream_logs():
-            self._process_entry(entry)
-            entries_processed += 1
+            if not self._process_entry(entry, metrics):
+                break
+            
+            bytes_read += len(entry.raw_line) if hasattr(entry, 'raw_line') and entry.raw_line else 200
             metrics.lines_processed += 1
             if entry:
                 metrics.entries_parsed += 1
-            if entries_processed % 100 == 0:
-                progress.update(task, advance=100)
+            
+            if bytes_read - last_update >= 1024:
+                progress.update(task, advance=bytes_read - last_update)
+                last_update = bytes_read
 
-    def _process_entry(self, entry: LogEntry):
+    def _process_entry(self, entry: LogEntry, metrics: PerformanceMetrics = None) -> bool:
+        if self._memory_limit_reached:
+            return False
+            
         process = psutil.Process()
         if process.memory_info().rss > 500 * 1024 * 1024:
             logging.warning("Memory usage high, consider decreasing max_memory_entries or improving memory efficiency")
         
         if self._parsed_entries >= self.config.max_memory_entries:
-            if not self._memory_warning_issued:
-                logging.warning(f"Memory limit reached ({self.config.max_memory_entries} entries). Stopping processing.")
-                self._memory_warning_issued = True
-            return
+            self._memory_limit_reached = True
+            logging.warning(f"Memory limit reached ({self.config.max_memory_entries} entries). Stopping processing.")
+            return False
         
         self._parsed_entries += 1
         date_key = entry.timestamp.strftime("%Y-%m-%d")
@@ -922,6 +979,8 @@ class RSyslogAnalyzer:
         
         for plugin in self.plugins:
             plugin.process_entry(entry)
+        
+        return True
 
     def _update_analysis(self, entry: LogEntry):
         self.analysis_results.total_entries += 1
@@ -1237,6 +1296,8 @@ Examples:
                        help="Disable rsyslog capability detection.")
     parser.add_argument("--config-file", type=str,
                        help="Load configuration from JSON file.")
+    parser.add_argument("--dry-run", action="store_true",
+                       help="Test parsing without loading full logs.")
     parser.add_argument("--version", action="version", 
                        version="RSyslogAnalyzer 4.0.0")
     return parser.parse_args()
@@ -1269,12 +1330,21 @@ def main():
             log_file=args.log_file,
             config=config
         )
-    except SecurityError as e:
-        logging.error(f"Security error: {e}")
+    except (SecurityError, ValueError) as e:
+        logging.error(f"Initialization error: {e}")
         return
     
     if args.system_info:
         analyzer.display_system_info()
+        return
+    
+    if args.dry_run:
+        if analyzer.log_file:
+            print(f"Dry run: Would analyze {analyzer.log_file}")
+            print("Parser would use patterns:")
+            parser_info = analyzer.parser.get_parser_info()
+            for i, desc in enumerate(parser_info["pattern_descriptions"], 1):
+                print(f"  {i}. {desc}")
         return
     
     analyzer.load_logs()
