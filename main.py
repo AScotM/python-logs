@@ -9,6 +9,8 @@ import bz2
 import lzma
 import subprocess
 import platform
+import resource
+import threading
 from datetime import datetime, timedelta
 from collections import defaultdict, Counter, OrderedDict
 from dataclasses import dataclass, field
@@ -22,6 +24,24 @@ from contextlib import contextmanager
 import time
 import psutil
 from enum import Enum, auto
+
+def check_dependencies():
+    missing = []
+    optional_modules = [('psutil', 'psutil'), ('rich', 'rich')]
+    
+    for module, pip_name in optional_modules:
+        try:
+            __import__(module)
+        except ImportError:
+            missing.append(pip_name)
+    
+    if missing:
+        logging.warning(f"Missing optional packages: {', '.join(missing)}")
+        logging.warning(f"Install with: pip install {' '.join(missing)}")
+    
+    return len(missing) == 0
+
+check_dependencies()
 
 try:
     from rich.console import Console
@@ -345,7 +365,8 @@ class AnalyzerConfig:
     def __init__(self, max_days: int = 30, truncate_length: int = 80, show_full_lines: bool = False,
                  wrap_lines: bool = False, max_lines_per_service: int = 5, color_output: bool = True,
                  verbose: bool = False, enable_analysis: bool = False, max_file_size_mb: int = 100,
-                 use_rsyslog_detection: bool = True, max_memory_entries: int = 100000):
+                 use_rsyslog_detection: bool = True, max_memory_entries: int = 100000,
+                 max_processed_lines: int = 1000000):
         self.max_days = max_days
         self.truncate_length = truncate_length
         self.show_full_lines = show_full_lines
@@ -357,6 +378,7 @@ class AnalyzerConfig:
         self.max_file_size_mb = max_file_size_mb
         self.use_rsyslog_detection = use_rsyslog_detection
         self.max_memory_entries = max_memory_entries
+        self.max_processed_lines = max_processed_lines
     
     @classmethod
     def from_file(cls, config_path: Path) -> "AnalyzerConfig":
@@ -389,10 +411,30 @@ class AnalyzerConfig:
             'truncate_length': (10, 1000),
             'max_lines_per_service': (1, 1000),
             'max_file_size_mb': (1, 1024),
-            'max_memory_entries': (1000, 1000000)
+            'max_memory_entries': (1000, 1000000),
+            'max_processed_lines': (1000, 10000000)
+        }
+        
+        type_checks = {
+            'max_days': int,
+            'truncate_length': int,
+            'max_lines_per_service': int,
+            'max_file_size_mb': int,
+            'max_memory_entries': int,
+            'max_processed_lines': int,
+            'show_full_lines': bool,
+            'wrap_lines': bool,
+            'color_output': bool,
+            'verbose': bool,
+            'enable_analysis': bool,
+            'use_rsyslog_detection': bool
         }
         
         for key, value in config_data.items():
+            if key in type_checks:
+                if not isinstance(value, type_checks[key]):
+                    raise TypeError(f"Config value {key} should be {type_checks[key].__name__}, got {type(value).__name__}")
+            
             if key in constraints:
                 min_val, max_val = constraints[key]
                 if min_val <= value <= max_val:
@@ -514,6 +556,8 @@ class LogParser:
                 logging.info(f"Detected rsyslogd version: {self.rsyslog_info.version}")
         
         self._compiled_patterns = self._compile_patterns()
+        self._month_pattern = re.compile(r'^[A-Z][a-z]{2}')
+        self._iso_pattern = re.compile(r'^\d{4}-\d{2}-\d{2}')
     
     def _compile_patterns(self) -> List[Tuple[Pattern, str, str]]:
         if self.rsyslog_info:
@@ -587,6 +631,9 @@ class LogParser:
     
     @lru_cache(maxsize=10000)
     def _parse_iso_timestamp_fallback(self, ts_str: str) -> Optional[datetime]:
+        if not ts_str:
+            return None
+        
         ts_str = ts_str.replace(' ', 'T')
         formats = [
             "%Y-%m-%dT%H:%M:%S.%fZ", "%Y-%m-%dT%H:%M:%SZ",
@@ -601,49 +648,57 @@ class LogParser:
         return None
     
     def parse_line(self, line: str, now: datetime, cutoff_date: datetime, metrics: PerformanceMetrics = None) -> Optional[LogEntry]:
-        if not self._is_likely_log_line(line):
+        try:
+            if not line or len(line.strip()) == 0:
+                return None
+            
+            if not self._is_likely_log_line(line):
+                return None
+            
+            likely_patterns = self._get_likely_patterns(line)
+            
+            for pattern_info in likely_patterns:
+                pattern, pattern_type, pattern_desc = pattern_info
+                match = pattern.match(line)
+                if match:
+                    try:
+                        group_dict = match.groupdict()
+                        timestamp = self._extract_timestamp(group_dict, pattern_type)
+                        
+                        if not timestamp or timestamp < cutoff_date or timestamp > now + timedelta(days=1):
+                            return None
+                        
+                        if metrics:
+                            metrics.pattern_matches[pattern_type] += 1
+                        
+                        return LogEntry(
+                            timestamp=timestamp,
+                            service=group_dict.get("service", "unknown").strip(),
+                            message=group_dict.get("message", "").strip(),
+                            level=group_dict.get("level"),
+                            host=group_dict.get("host"),
+                            pid=group_dict.get("pid"),
+                            raw_line=line
+                        )
+                        
+                    except (ValueError, KeyError, AttributeError) as e:
+                        if self.verbose:
+                            logging.debug(f"Failed to parse line with {pattern_type}: {e}")
+                        continue
+            
             return None
-        
-        likely_patterns = self._get_likely_patterns(line)
-        
-        for pattern_info in likely_patterns:
-            pattern, pattern_type, pattern_desc = pattern_info
-            match = pattern.match(line)
-            if match:
-                try:
-                    group_dict = match.groupdict()
-                    timestamp = self._extract_timestamp(group_dict, pattern_type)
-                    
-                    if not timestamp or timestamp < cutoff_date or timestamp > now + timedelta(days=1):
-                        return None
-                    
-                    if metrics:
-                        metrics.pattern_matches[pattern_type] += 1
-                    
-                    return LogEntry(
-                        timestamp=timestamp,
-                        service=group_dict.get("service", "unknown").strip(),
-                        message=group_dict.get("message", "").strip(),
-                        level=group_dict.get("level"),
-                        host=group_dict.get("host"),
-                        pid=group_dict.get("pid"),
-                        raw_line=line
-                    )
-                    
-                except (ValueError, KeyError) as e:
-                    if self.verbose:
-                        logging.debug(f"Failed to parse line with {pattern_type}: {e}")
-                    continue
-        
-        return None
+        except (ValueError, TypeError, AttributeError) as e:
+            if self.verbose:
+                logging.debug(f"Parse error for line '{line[:50]}...': {e}")
+            return None
     
     def _get_likely_patterns(self, line: str) -> List[Tuple[Pattern, str, str]]:
         if not line or len(line) < 15:
             return []
         
-        if line[:3] in MONTHS:
+        if self._month_pattern.match(line[:3]):
             return [p for p in self._compiled_patterns if p[1].startswith('traditional')]
-        elif re.match(r'^\d{4}-\d{2}-\d{2}', line):
+        elif self._iso_pattern.match(line):
             return [p for p in self._compiled_patterns if p[1].startswith(('iso', 'journal'))]
         elif ':' in line and len(line.split(':', 1)) > 1:
             return [p for p in self._compiled_patterns if 'service' in p[0].groupindex]
@@ -722,6 +777,7 @@ class RSyslogAnalyzer:
         self.analysis_results = AnalysisResults()
         self.plugins: List[AnalysisPlugin] = [ErrorClusterPlugin(), RateLimitPlugin()]
         self.audit_logger = AuditLogger()
+        self._lock = threading.RLock()
         
         self._processed_lines = 0
         self._parsed_entries = 0
@@ -755,14 +811,15 @@ class RSyslogAnalyzer:
 
     def _find_log_file(self) -> Optional[str]:
         candidates = []
+        rotation_patterns = [
+            "*.log", "*.log.[0-9]", "*.log.[0-9].gz",
+            "*.log-[0-9]*", "*.log.[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]",
+            "*.log.*.gz", "*.log.*.bz2", "*.log.*.xz"
+        ]
+        
         for base_path in DEFAULT_SYSLOG_PATHS:
             if self._is_readable_log(base_path):
                 candidates.append((base_path, os.path.getmtime(base_path)))
-            
-            patterns = [f"{base_path}.{ext}" for ext in ["1", "2", "3", "0"]]
-            for pattern in patterns:
-                if self._is_readable_log(pattern):
-                    candidates.append((pattern, os.path.getmtime(pattern)))
             
             for ext in ['.gz', '.bz2', '.xz']:
                 compressed_path = base_path + ext
@@ -771,9 +828,10 @@ class RSyslogAnalyzer:
             
             path_obj = Path(base_path)
             if path_obj.parent.exists():
-                for rotated_file in path_obj.parent.glob(f"{path_obj.name}.*"):
-                    if rotated_file.is_file() and rotated_file.suffix in ['.gz', '.bz2', '.xz', '.1', '.2', '.3', '.0']:
-                        candidates.append((str(rotated_file), rotated_file.stat().st_mtime))
+                for pattern in rotation_patterns:
+                    for rotated_file in path_obj.parent.glob(pattern):
+                        if rotated_file.is_file():
+                            candidates.append((str(rotated_file), rotated_file.stat().st_mtime))
         
         if not candidates:
             logging.error("No standard syslog file found or insufficient permissions.")
@@ -793,38 +851,25 @@ class RSyslogAnalyzer:
         ]
         
         try:
-            resolved = Path(path).resolve(strict=True)
+            resolved = Path(path).resolve()
             
             if resolved.is_symlink():
-                target = resolved.readlink()
-                if not target.is_absolute():
-                    target = (resolved.parent / target).resolve()
-                if not self._is_path_in_allowed_dirs(target, allowed_dirs):
-                    return False
-                resolved = target.resolve()
+                real_target = os.path.realpath(path)
+                resolved = Path(real_target)
             
             for allowed_dir in allowed_dirs:
-                if resolved == allowed_dir or resolved.parent == allowed_dir:
-                    return True
                 try:
-                    relative = resolved.relative_to(allowed_dir)
-                    if '..' not in str(relative):
+                    if resolved.is_relative_to(allowed_dir):
+                        if resolved.parent.stat().st_mode & 0o002:
+                            logging.warning(f"Path {resolved.parent} is world-writable")
+                            return False
                         return True
-                except ValueError:
+                except (ValueError, AttributeError):
                     continue
+            
             return False
-        except (OSError, RuntimeError):
+        except (OSError, RuntimeError, PermissionError):
             return False
-    
-    def _is_path_in_allowed_dirs(self, path: Path, allowed_dirs: List[Path]) -> bool:
-        for allowed_dir in allowed_dirs:
-            try:
-                relative = path.relative_to(allowed_dir)
-                if '..' not in str(relative):
-                    return True
-            except ValueError:
-                continue
-        return False
 
     @contextmanager
     def _open_log_file(self, file_path: str):
@@ -868,7 +913,7 @@ class RSyslogAnalyzer:
         now = datetime.now()
         cutoff_date = now - timedelta(days=self.config.max_days)
         lines_processed = 0
-        max_lines = self.config.max_memory_entries * 10
+        max_lines = min(self.config.max_processed_lines, self.config.max_memory_entries * 10)
         
         try:
             with self._open_log_file(self.log_file) as f:
@@ -907,27 +952,28 @@ class RSyslogAnalyzer:
         metrics = PerformanceMetrics(start_time=time.time())
         
         try:
-            if show_progress and self.config.color_output:
-                with Progress(
-                    SpinnerColumn(),
-                    TextColumn("[progress.description]{task.description}"),
-                    BarColumn(),
-                    TaskProgressColumn(),
-                    TextColumn("[progress.percentage]{task.percentage:>3.0f}%"),
-                    console=console,
-                    transient=True
-                ) as progress:
-                    task = progress.add_task("Parsing logs...", total=file_size)
-                    self._process_file_with_progress(progress, task, metrics)
-            else:
-                if file_size > 10 * 1024 * 1024:
-                    logging.info(f"Processing large file ({file_size / (1024*1024):.1f} MB)...")
-                self._process_file(metrics)
+            with self._lock:
+                if show_progress and self.config.color_output:
+                    with Progress(
+                        SpinnerColumn(),
+                        TextColumn("[progress.description]{task.description}"),
+                        BarColumn(),
+                        TaskProgressColumn(),
+                        TextColumn("[progress.percentage]{task.percentage:>3.0f}%"),
+                        console=console,
+                        transient=True
+                    ) as progress:
+                        task = progress.add_task("Parsing logs...", total=file_size)
+                        self._process_file_with_progress(progress, task, metrics)
+                else:
+                    if file_size > 10 * 1024 * 1024:
+                        logging.info(f"Processing large file ({file_size / (1024*1024):.1f} MB)...")
+                    self._process_file(metrics)
 
-            if self.config.verbose:
-                summary = metrics.get_summary()
-                logging.info(f"Performance: {summary['lines_per_second']} lines/sec, "
-                           f"{summary['parse_success_rate']:.1f}% success rate")
+                if self.config.verbose:
+                    summary = metrics.get_summary()
+                    logging.info(f"Performance: {summary['lines_per_second']} lines/sec, "
+                               f"{summary['parse_success_rate']:.1f}% success rate")
 
         except (FileNotFoundError, PermissionError, SecurityError) as e:
             logging.error(f"Failed to process log file: {e}")
@@ -958,17 +1004,22 @@ class RSyslogAnalyzer:
                 last_update = bytes_read
 
     def _process_entry(self, entry: LogEntry, metrics: PerformanceMetrics = None) -> bool:
-        if self._memory_limit_reached:
+        if not entry or self._memory_limit_reached:
             return False
-            
-        process = psutil.Process()
-        if process.memory_info().rss > 500 * 1024 * 1024:
-            logging.warning("Memory usage high, consider decreasing max_memory_entries or improving memory efficiency")
         
         if self._parsed_entries >= self.config.max_memory_entries:
             self._memory_limit_reached = True
-            logging.warning(f"Memory limit reached ({self.config.max_memory_entries} entries). Stopping processing.")
+            logging.warning(f"Memory entry limit reached ({self.config.max_memory_entries} entries). Stopping processing.")
             return False
+        
+        try:
+            usage = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+            if usage > 400 * 1024:
+                self._memory_limit_reached = True
+                logging.warning(f"Memory limit reached ({usage/1024:.1f}MB). Stopping processing.")
+                return False
+        except (AttributeError, ValueError):
+            pass
         
         self._parsed_entries += 1
         date_key = entry.timestamp.strftime("%Y-%m-%d")
@@ -994,12 +1045,13 @@ class RSyslogAnalyzer:
         self.analysis_results.service_counts[entry.service] += 1
 
     def build_tree(self):
-        for date_key, services in self.tree.items():
-            for service, logs in services.items():
-                services[service] = sorted(logs, key=lambda x: x.timestamp)
-        if self.tree and self.config.enable_analysis:
-            dates = sorted(self.tree.keys())
-            self.analysis_results.date_range = (dates[0], dates[-1])
+        with self._lock:
+            for date_key, services in self.tree.items():
+                for service, logs in services.items():
+                    services[service] = sorted(logs, key=lambda x: x.timestamp)
+            if self.tree and self.config.enable_analysis:
+                dates = sorted(self.tree.keys())
+                self.analysis_results.date_range = (dates[0], dates[-1])
 
     def display_system_info(self):
         parser_info = self.parser.get_parser_info()
@@ -1292,6 +1344,8 @@ Examples:
                        help="Maximum file size in MB (default: 100).")
     parser.add_argument("--max-memory-entries", type=int, default=100000,
                        help="Maximum log entries to keep in memory (default: 100000).")
+    parser.add_argument("--max-processed-lines", type=int, default=1000000,
+                       help="Maximum lines to process (default: 1000000).")
     parser.add_argument("--no-rsyslog-detection", action="store_true",
                        help="Disable rsyslog capability detection.")
     parser.add_argument("--config-file", type=str,
@@ -1319,6 +1373,7 @@ def main():
                 enable_analysis=args.enable_analysis or args.summary or args.export,
                 max_file_size_mb=args.max_file_size,
                 max_memory_entries=args.max_memory_entries,
+                max_processed_lines=args.max_processed_lines,
                 use_rsyslog_detection=not args.no_rsyslog_detection
             )
     except ValueError as e:
