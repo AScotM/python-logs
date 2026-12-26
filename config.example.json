@@ -1,0 +1,12 @@
+{
+  "max_days": 30,
+  "max_file_size_mb": 100,
+  "max_processed_lines": 1000000,
+  "max_memory_entries": 100000,
+  "max_line_bytes": 65536,
+  "max_lines_per_service": 5,
+  "truncate_length": 80,
+  "timezone": "local",
+  "window_minutes": 5,
+  "rate_threshold": 100
+}
